@@ -56,8 +56,14 @@ import isaaclab_tasks  # noqa: F401
 from isaaclab.envs import DirectMARLEnv, multi_agent_to_single_agent
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab.utils.dict import print_dict
-from isaaclab.utils.pretrained_checkpoint import get_published_pretrained_checkpoint
-from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper, export_policy_as_jit, export_policy_as_onnx
+from isaaclab_rl.utils.pretrained_checkpoint import get_published_pretrained_checkpoint
+from isaaclab_rl.rsl_rl import (
+    RslRlOnPolicyRunnerCfg,
+    RslRlVecEnvWrapper,
+    export_policy_as_jit,
+    export_policy_as_onnx,
+    handle_deprecated_rsl_rl_cfg,
+)
 from isaaclab_tasks.utils import get_checkpoint_path
 
 import unitree_rl_lab.tasks  # noqa: F401
@@ -75,6 +81,8 @@ def main():
         entry_point_key="play_env_cfg_entry_point",
     )
     agent_cfg: RslRlOnPolicyRunnerCfg = cli_args.parse_rsl_rl_cfg(args_cli.task, args_cli)
+    agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, version("rsl-rl-lib"))
+
 
     # specify directory for logging experiments
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)
@@ -130,12 +138,11 @@ def main():
     policy = runner.get_inference_policy(device=env.unwrapped.device)
 
     # extract the neural network module
-    # we do this in a try-except to maintain backwards compatibility.
-    try:
-        # version 2.3 onwards
+    if hasattr(runner.alg, "actor"):
+        policy_nn = runner.alg.actor
+    elif hasattr(runner.alg, "policy"):
         policy_nn = runner.alg.policy
-    except AttributeError:
-        # version 2.2 and below
+    else:
         policy_nn = runner.alg.actor_critic
 
     # extract the normalizer
@@ -153,6 +160,27 @@ def main():
 
     dt = env.unwrapped.step_dt
 
+    # create keyboard teleoperation interface
+    try:
+        import omni.appwindow
+        if omni.appwindow.get_default_app_window() is not None:
+            from isaaclab.devices import Se2Keyboard, Se2KeyboardCfg
+            teleop_interface = Se2Keyboard(Se2KeyboardCfg(v_x_sensitivity=1.0, v_y_sensitivity=0.8, omega_z_sensitivity=1.0, sim_device=env.unwrapped.device))
+            print("\n" + "=" * 60)
+            print("[INFO] 🎮 键盘实时遥控功能已开启！在 3D 界面聚焦时使用键盘控制：")
+            print("   W / ↑ : 前进")
+            print("   S / ↓ : 后退")
+            print("   A / ← : 向左平移")
+            print("   D / → : 向右平移")
+            print("   Z / Numpad 7 : 左转")
+            print("   X / Numpad 9 : 右转")
+            print("   L            : 重置速度指令")
+            print("=" * 60 + "\n")
+        else:
+            teleop_interface = None
+    except Exception:
+        teleop_interface = None
+
     # reset environment
     obs = env.get_observations()
     if version("rsl-rl-lib").startswith("2.3."):
@@ -161,6 +189,13 @@ def main():
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()
+        # update keyboard control if key is pressed
+        if teleop_interface is not None:
+            keyboard_cmd = teleop_interface.advance()
+            if keyboard_cmd.abs().sum() > 1e-4:
+                cmd_term = env.unwrapped.command_manager.get_term("base_velocity")
+                cmd_term.vel_command_b[:, :3] = keyboard_cmd.to(env.unwrapped.device)
+
         # run everything in inference mode
         with torch.inference_mode():
             # agent stepping

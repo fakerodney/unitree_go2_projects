@@ -409,7 +409,11 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
 class RobotPlayEnvCfg(RobotEnvCfg):
     def __post_init__(self):
         super().__post_init__()
-        self.scene.num_envs = 32
-        self.scene.terrain.terrain_generator.num_rows = 2
-        self.scene.terrain.terrain_generator.num_cols = 1
-        self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges
+        self.scene.terrain.terrain_type = "plane"  # 使用纯平地面，使机器狗平铺分散在网格上
+        self.scene.env_spacing = 4.0               # 每只狗之间保持 4 米间隔，绝对不会堆在一块
+        self.scene.num_envs = 16
+        self.curriculum.terrain_levels = None      # 平面模式禁用地形难度课程
+        self.commands.base_velocity.rel_standing_envs = 0.0  # 零发呆概率，全员跑起来
+        self.commands.base_velocity.ranges.lin_vel_x = (0.6, 1.0)  # 前进速度
+        self.commands.base_velocity.ranges.lin_vel_y = (-0.2, 0.2)
+        self.commands.base_velocity.ranges.ang_vel_z = (-0.3, 0.3)
