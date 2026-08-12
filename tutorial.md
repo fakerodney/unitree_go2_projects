@@ -1,341 +1,367 @@
-# Unitree Go2 强化学习训练教程
+# Training Unitree Go2 with Reinforcement Learning
 
-> 本文档面向有一定技术背景、但尚未深入接触机器人强化学习的读者。
+> This guide is intended for readers with a technical background who are new to reinforcement learning for robotics.
 
 ---
 
-## 1. 我们在做什么？
+## 1. What Are We Building?
 
-我们在用 **强化学习（Reinforcement Learning, RL）** 教一只虚拟的四足机器狗（Unitree Go2）学会走路。
+We use **reinforcement learning (RL)** to teach a simulated Unitree Go2 quadruped robot how to walk.
 
-整个流程可以用一句话概括：
+The entire process can be summarized in one sentence:
 
-> **在 GPU 物理模拟器中同时运行几千只虚拟机器狗，让它们通过"试错"自己学会走路，然后把学到的"大脑"（神经网络）导出，装到真实机器狗上。**
+> **Run thousands of simulated robots in parallel in a GPU physics simulator, let them learn to walk through trial and error, then export the learned neural network—the robot's "brain"—and deploy it to a real Go2.**
 
 ```mermaid
 graph LR
-    A[定义任务和奖励] --> B[GPU 并行仿真训练]
-    B --> C[导出神经网络模型]
-    C --> D[部署到真实 Go2 机器狗]
+    A[Define the task and rewards] --> B[Train in GPU-parallel simulation]
+    B --> C[Export the neural network]
+    C --> D[Deploy to a real Go2]
 ```
 
 ---
 
-## 2. 技术栈总览
+## 2. Technology Stack
 
-| 技术 | 作用 | 类比 |
+| Technology | Role | Analogy |
 |:---|:---|:---|
-| **Isaac Sim** | NVIDIA 的物理引擎/渲染器，模拟真实世界的重力、碰撞、摩擦 | 一个超级逼真的游戏引擎 |
-| **Isaac Lab** | 基于 Isaac Sim 的 RL 训练框架，管理环境、奖励、观测 | 训练场的管理系统 |
-| **RSL-RL** | 苏黎世机器人系统实验室开发的 RL 算法库，实现 PPO 算法 | 机器狗的"教练" |
-| **unitree_rl_lab** | Unitree 官方的任务配置包，定义 Go2 的关节、奖励函数等 | 定制化的课程大纲 |
-| **PyTorch** | 底层神经网络框架 | 机器狗"大脑"的载体 |
-| **unitree_sdk2** | Unitree 的硬件 SDK，用于在真实机器狗上运行模型 | 真实世界的遥控器 |
-| **ROS2** | 机器人操作系统，用于传感器数据通信（本项目中非必须） | 机器人各部件之间的通信总线 |
+| **Isaac Sim** | NVIDIA's physics and rendering engine, which simulates gravity, collisions, and friction | A highly realistic game engine |
+| **Isaac Lab** | An RL framework built on Isaac Sim that manages environments, observations, rewards, and other task components | The training facility's management system |
+| **RSL-RL** | An RL library developed by the Robotics Systems Lab at ETH Zurich; it provides the PPO implementation used here | The robot's coach |
+| **unitree_rl_lab** | Unitree's task configuration package, which defines the Go2 model, rewards, observations, and related settings | A customized curriculum |
+| **PyTorch** | The underlying neural-network framework | The platform that hosts the robot's "brain" |
+| **unitree_sdk2** | Unitree's hardware SDK for communicating with and controlling the physical robot | The real-world control interface |
+| **ROS 2** | A robotics middleware commonly used for sensor communication and larger autonomy systems; it is not required by this project | A communication bus between robot components |
 
 > [!NOTE]
-> 本项目中 **ROS2 不是必须的**。训练和推理完全在 Isaac Lab 框架内完成。ROS2 主要用于真实机器狗上的传感器集成和更复杂的自主导航场景。
+> **ROS 2 is not required for this project.** Training and policy inference run entirely within Isaac Lab. ROS 2 is mainly relevant when integrating additional sensors or building more complex autonomous-navigation systems on the physical robot.
 
 ---
 
-## 3. 核心概念：强化学习如何训练机器狗
+## 3. How Reinforcement Learning Trains the Robot
 
-### 3.1 不是"狗向狗学习"，而是"共享同一个大脑"
+### 3.1 The Robots Share One Brain
 
-你看到的 16 只狗**不是互相学习**的关系。真正的机制是：
+The 16 robots shown during playback are **not learning from one another**. They are all controlled by the same neural network:
 
 ```
-┌─────────────────────────────────────────────┐
-│          一个共享的神经网络（Actor）            │
-│   输入: 45维观测 → 输出: 12维关节角度指令        │
-└──────────────┬──────────────────────────────┘
-               │ 同一个网络，同时控制所有狗
-    ┌──────────┼──────────┐
-    ▼          ▼          ▼
-  狗 #0      狗 #1  ...  狗 #4095
-  (环境0)    (环境1)     (环境4095)
-    │          │          │
-    ▼          ▼          ▼
-  各自独立地产生经验（观测、动作、奖励）
-    │          │          │
-    └──────────┼──────────┘
-               ▼
-     汇总所有经验，更新神经网络参数
+┌──────────────────────────────────────────────┐
+│          One shared neural network           │
+│   Input: 45 observations → Output: 12 actions│
+└────────────────┬─────────────────────────────┘
+                 │ The same network controls every robot
+      ┌──────────┼──────────┐
+      ▼          ▼          ▼
+   Robot #0   Robot #1  ... Robot #4095
+   (env 0)    (env 1)       (env 4095)
+      │          │          │
+      ▼          ▼          ▼
+   Each environment independently produces
+   experience: observations, actions, and rewards
+      │          │          │
+      └──────────┼──────────┘
+                 ▼
+       Aggregate all experience and
+       update the shared network
 ```
 
-- 所有狗共享**同一个神经网络**，但每只狗处于**不同的随机环境**（不同的地形、不同的初始姿态、不同的速度指令）
-- 每只狗独立产生"经验"（我做了什么动作 → 得到了什么奖励）
-- 所有经验**汇总在一起**用来更新这一个共享网络
-- **没有"狗1比狗2优秀"的比较**，而是统计意义上的平均：所有狗的经验加在一起，告诉网络"什么动作在什么情况下更好"
+- Every robot uses **the same neural network**, but each one runs in an independent randomized environment with different terrain, initial poses, and velocity commands.
+- Each robot independently produces experience: what action it took and what reward it received.
+- Experience from all environments is combined to update the one shared network.
+- There is no direct comparison in which one robot "beats" another. Instead, the combined experience statistically tells the network which actions work well in which situations.
 
 > [!IMPORTANT]
-> 多只狗的意义是**加速数据收集**，不是竞争。4096 只狗同时跑，等于 1 只狗跑 4096 倍的时间。这就是为什么 GPU 并行仿真如此重要。
+> The purpose of running many robots is to **collect data faster**, not to make them compete. Running 4,096 robots in parallel collects experience at roughly the rate of one robot running for 4,096 times as long. This is why GPU-parallel simulation is so valuable.
 
-### 3.2 PPO 算法简介
+### 3.2 PPO in Brief
 
-我们使用的算法叫 **PPO（Proximal Policy Optimization）**，它的训练循环是：
+This project uses **Proximal Policy Optimization (PPO)**. A simplified training loop looks like this:
 
 ```
-重复 3000 次 {
-    1. 用当前网络控制所有狗走 24 步（收集经验）
-    2. 计算每步的奖励
-    3. 用这些经验更新网络参数（梯度下降）
-    4. 保存 checkpoint
+Repeat for 3,000 iterations {
+    1. Use the current policy to control every robot for 24 steps
+    2. Calculate the reward for every step
+    3. Update the neural-network parameters with the collected experience
+    4. Save checkpoints at the configured interval
 }
 ```
 
-- **策略网络（Actor）**：输入观测，输出动作。就是机器狗的"大脑"。
-- **价值网络（Critic）**：评估当前状态有多好。辅助训练用，部署时不需要。
+- **Actor (policy network):** Takes observations as input and produces actions. This becomes the deployed robot "brain."
+- **Critic (value network):** Estimates how valuable the current state is. It supports training but is not needed during deployment.
 
-### 3.3 观测（输入）和动作（输出）
+### 3.3 Observations and Actions
 
-**神经网络输入（45 维观测向量）**：
+**Policy input: a 45-dimensional observation vector**
 
-| 观测量 | 维度 | 含义 |
+| Observation | Dimensions | Meaning |
 |:---|:---:|:---|
-| `base_ang_vel` | 3 | 机体角速度（陀螺仪） |
-| `projected_gravity` | 3 | 重力在机体坐标系的投影（判断倾斜） |
-| `velocity_commands` | 3 | 期望速度指令（前进、横移、转弯） |
-| `joint_pos_rel` | 12 | 12 个关节的相对角度 |
-| `joint_vel_rel` | 12 | 12 个关节的角速度 |
-| `last_action` | 12 | 上一步的动作 |
+| `base_ang_vel` | 3 | Base angular velocity measured by the IMU gyroscope |
+| `projected_gravity` | 3 | Gravity projected into the robot's body frame, indicating its orientation |
+| `velocity_commands` | 3 | Desired forward, lateral, and yaw velocities |
+| `joint_pos_rel` | 12 | Relative positions of the 12 joints |
+| `joint_vel_rel` | 12 | Velocities of the 12 joints |
+| `last_action` | 12 | The action produced on the previous control step |
 
-**神经网络输出（12 维动作向量）**：
+**Policy output: a 12-dimensional action vector**
 
-Go2 有 4 条腿 × 3 个关节（髋关节 hip、大腿 thigh、小腿 calf）= 12 个关节目标角度。
+The Go2 has four legs with three actuated joints per leg—hip, thigh, and calf—for a total of 12 target joint positions.
 
-### 3.4 奖励函数：教狗"什么是好的"
+### 3.4 Rewards: Defining Good Behavior
 
-奖励函数定义在 [velocity_env_cfg.py](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L268-L343) 的 `RewardsCfg` 类中。
+The reward configuration is defined by `RewardsCfg` in [velocity_env_cfg.py](source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L268-L343).
 
-| 奖励项 | 权重 | 含义 |
+| Reward term | Weight | Purpose |
 |:---|:---:|:---|
-| `track_lin_vel_xy` | +1.5 | 跟踪目标线速度（**核心正奖励**） |
-| `track_ang_vel_z` | +0.75 | 跟踪目标转弯速度 |
-| `flat_orientation_l2` | -2.5 | 惩罚身体倾斜（鼓励站稳） |
-| `joint_torques` | -0.0002 | 惩罚关节力矩过大（节能） |
-| `action_rate` | -0.1 | 惩罚动作剧烈变化（平滑步态） |
-| `feet_air_time` | +0.1 | 奖励脚离地时间（鼓励抬腿） |
-| `undesired_contacts` | -1 | 惩罚非脚部触地（别用膝盖走路） |
+| `track_lin_vel_xy` | +1.5 | Tracks the commanded planar velocity—the **primary positive reward** |
+| `track_ang_vel_z` | +0.75 | Tracks the commanded yaw velocity |
+| `flat_orientation_l2` | -2.5 | Penalizes body tilt and encourages stability |
+| `joint_torques` | -0.0002 | Penalizes excessive joint torque and encourages efficiency |
+| `action_rate` | -0.1 | Penalizes rapid action changes and encourages smooth motion |
+| `feet_air_time` | +0.1 | Rewards appropriate foot air time and encourages stepping |
+| `undesired_contacts` | -1 | Penalizes non-foot contacts, such as walking on the knees |
 
-**训练的本质**：神经网络通过反复试错，找到一组关节角度序列，使得总奖励最大化。
+In essence, training searches for joint-motion sequences that maximize the total reward over time.
 
 ---
 
-## 4. 代码结构索引
+## 4. Codebase Map
 
-### 4.1 项目目录
+### 4.1 Project Structure
 
 ```
 unitree_rl_lab/
 ├── scripts/rsl_rl/
-│   ├── train.py          ← 训练入口脚本
-│   ├── play.py           ← 推理/回放入口脚本
-│   └── cli_args.py       ← 命令行参数解析
+│   ├── train.py          ← Training entry point
+│   ├── play.py           ← Inference and playback entry point
+│   └── cli_args.py       ← Command-line arguments
 │
 ├── source/unitree_rl_lab/unitree_rl_lab/
 │   ├── tasks/locomotion/
 │   │   ├── robots/go2/
-│   │   │   └── velocity_env_cfg.py  ← ⭐ Go2 的环境配置（奖励、观测、地形等）
+│   │   │   └── velocity_env_cfg.py  ← Go2 environment, rewards, observations, and terrain
 │   │   ├── agents/
-│   │   │   └── rsl_rl_ppo_cfg.py    ← ⭐ PPO 算法超参数
-│   │   └── mdp/                     ← 奖励/观测/终止条件的具体实现
-│   └── assets/robots/unitree/       ← Go2 的 URDF/USD 模型定义
+│   │   │   └── rsl_rl_ppo_cfg.py    ← PPO hyperparameters
+│   │   └── mdp/                     ← Reward, observation, command, and curriculum implementations
+│   └── assets/robots/                ← Unitree robot URDF/USD configuration
 │
 └── logs/rsl_rl/unitree_go2_velocity/
-    └── 2026-08-08_17-56-57/         ← 训练结果目录
-        ├── model_2999.pt            ← 最终模型 checkpoint
+    └── <timestamp>/                  ← One training run
+        ├── model_2999.pt             ← Example training checkpoint
         ├── exported/
-        │   ├── policy.pt            ← JIT 导出模型（部署用）
-        │   └── policy.onnx          ← ONNX 导出模型（部署用）
+        │   ├── policy.pt             ← Exported JIT policy
+        │   └── policy.onnx           ← Exported ONNX policy
         └── params/
-            ├── env.yaml             ← 环境配置快照
-            ├── agent.yaml           ← 算法配置快照
-            └── deploy.yaml          ← 部署配置（关节映射等）
+            ├── env.yaml              ← Environment configuration snapshot
+            ├── agent.yaml            ← Agent configuration snapshot
+            └── deploy.yaml           ← Deployment and joint-mapping configuration
 ```
 
-### 4.2 关键文件详解
+The `logs` directory is generated locally during training and is ignored by Git.
 
-#### 环境配置：[velocity_env_cfg.py](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py)
+### 4.2 Important Files
 
-- [RobotSceneCfg](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L68-L112)：场景配置（地形、机器人模型、传感器）
-- [RewardsCfg](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L268-L343)：奖励函数定义
-- [ObservationsCfg](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L214-L265)：观测量定义
-- [RobotPlayEnvCfg](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L408-L420)：推理/回放时的配置
+#### Environment configuration
 
-#### 算法配置：[rsl_rl_ppo_cfg.py](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/agents/rsl_rl_ppo_cfg.py)
+[velocity_env_cfg.py](source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py) contains:
 
-- 网络结构：`[512, 256, 128]` 三层 MLP
-- 学习率：`1e-3`
-- 训练步数：每次收集 24 步经验
+- [`RobotSceneCfg`](source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L68-L112): Terrain, robot assets, sensors, and lighting.
+- [`ObservationsCfg`](source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L214-L265): Actor and critic observations.
+- [`RewardsCfg`](source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L268-L343): Reward terms and weights.
+- [`RobotPlayEnvCfg`](source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L408-L419): Overrides used for policy playback.
 
-#### 训练脚本：[train.py](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/scripts/rsl_rl/train.py)
+#### PPO configuration
 
-#### 推理脚本：[play.py](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/scripts/rsl_rl/play.py)
+[rsl_rl_ppo_cfg.py](source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/agents/rsl_rl_ppo_cfg.py) defines:
+
+- Actor and critic MLPs with hidden layers `[512, 256, 128]`.
+- An initial learning rate of `1e-3`.
+- Rollouts of 24 steps per environment before each update.
+
+#### Entry points
+
+- [train.py](scripts/rsl_rl/train.py): Creates the environment, starts RSL-RL training, and saves checkpoints and configuration snapshots.
+- [play.py](scripts/rsl_rl/play.py): Loads a checkpoint, runs inference, and exports JIT and ONNX policies.
 
 ---
 
-## 5. 训练结果的存储格式
+## 5. Training Outputs
 
-训练完成后，结果保存在 `logs/rsl_rl/unitree_go2_velocity/<时间戳>/` 目录下：
-
-### 5.1 模型 Checkpoint（`.pt` 文件）
+Training results are written to:
 
 ```
-model_2999.pt  ← 第 2999 次迭代时的完整快照
+logs/rsl_rl/unitree_go2_velocity/<timestamp>/
 ```
 
-包含：
-- **Actor 网络权重**（策略网络 — 用于部署）
-- **Critic 网络权重**（价值网络 — 仅训练时用）
-- **优化器状态**（用于继续训练）
-- **观测归一化参数**
+### 5.1 Training Checkpoints
 
-### 5.2 导出的部署模型
+```
+model_2999.pt  ← Full training state at iteration 2,999
+```
+
+A checkpoint typically contains:
+
+- Actor network weights used by the deployed policy.
+- Critic network weights used only during training.
+- Optimizer state for resuming training.
+- Observation-normalization state when normalization is enabled.
+
+### 5.2 Exported Deployment Models
 
 ```
 exported/
-├── policy.pt     ← PyTorch JIT 格式（用于 Python 部署）
-└── policy.onnx   ← ONNX 格式（用于 C++/嵌入式部署）
+├── policy.pt     ← PyTorch JIT model for Python inference
+└── policy.onnx   ← ONNX model for C++ or embedded inference
 ```
 
-这些文件只包含 Actor 网络的前向推理部分，体积小（~750KB），可以直接加载到真实机器狗上。
+These exports contain the policy inference path needed at deployment time rather than the entire training state.
 
-### 5.3 配置快照
+### 5.3 Configuration Snapshots
 
 ```
 params/
-├── deploy.yaml   ← 部署关键参数（关节映射、观测缩放等）
-├── env.yaml      ← 完整环境配置
-└── agent.yaml    ← 算法超参数
+├── deploy.yaml   ← Joint mapping, observation terms, and action-processing settings
+├── env.yaml      ← Complete environment configuration
+└── agent.yaml    ← PPO and runner configuration
 ```
+
+Keeping the policy and `deploy.yaml` together is essential: deployment must reproduce the same observation ordering and action processing used during training.
 
 ---
 
-## 6. 如何部署到真实的 Go2 机器狗
+## 6. Deploying to a Physical Go2
 
-### 6.1 部署流程概览
+### 6.1 Deployment Pipeline
 
 ```mermaid
 graph TD
-    A[训练完成] --> B[导出 policy.pt / policy.onnx]
-    B --> C[拷贝到 Go2 机载电脑]
-    C --> D[运行部署脚本]
-    D --> E[读取 IMU + 关节编码器]
-    E --> F[构建 45 维观测向量]
-    F --> G[喂入神经网络]
-    G --> H[输出 12 维关节角度]
-    H --> I[发送到电机控制器]
+    A[Complete training] --> B[Export policy.pt and policy.onnx]
+    B --> C[Validate with MuJoCo sim-to-sim]
+    C --> D[Load the policy and deploy.yaml]
+    D --> E[Read IMU and joint state]
+    E --> F[Build the 45-dimensional observation]
+    F --> G[Run policy inference]
+    G --> H[Produce 12 joint actions]
+    H --> I[Send motor commands]
     I --> E
 ```
 
-### 6.2 具体步骤
+The repository's supported deployment path is the C++ controller under [`deploy/robots/go2`](deploy/robots/go2), using Unitree SDK2 and ONNX Runtime. The Python snippet below is conceptual pseudocode rather than a drop-in SDK2 program.
 
-**步骤 1：准备文件**
-
-将以下文件拷贝到 Go2 机载电脑（通过 SSH/U盘）：
-```
-exported/policy.pt        ← 神经网络模型
-params/deploy.yaml        ← 部署参数（关节映射、缩放系数）
-```
-
-**步骤 2：安装 unitree_sdk2_python**
-
-Go2 机载电脑上需要安装 Unitree 的 Python SDK：
-```bash
-pip install unitree_sdk2_python
-```
-
-**步骤 3：编写部署脚本**
-
-部署脚本的核心逻辑（伪代码）：
+### 6.2 Conceptual Control Loop
 
 ```python
+import time
 import torch
-from unitree_sdk2_python import Go2
 
-# 加载训练好的策略网络
+# Load the exported policy.
 policy = torch.jit.load("policy.pt")
 
-# 连接真实机器狗
-robot = Go2()
-
 while True:
-    # 1. 从 IMU 和关节编码器读取传感器数据
-    imu_data = robot.get_imu()          # 角速度、重力方向
-    joint_pos = robot.get_joint_pos()   # 12 个关节角度
-    joint_vel = robot.get_joint_vel()   # 12 个关节速度
+    # 1. Read the IMU and joint encoders.
+    imu_data = read_imu()
+    joint_pos = read_joint_positions()
+    joint_vel = read_joint_velocities()
 
-    # 2. 构建观测向量（与训练时一致）
+    # 2. Reproduce the observation vector used during training.
     obs = build_observation(imu_data, joint_pos, joint_vel, command, last_action)
 
-    # 3. 神经网络推理
+    # 3. Run neural-network inference.
     action = policy(obs)
 
-    # 4. 发送关节角度指令到电机
-    target_pos = default_pos + action * scale  # deploy.yaml 中的 scale 和 offset
-    robot.set_joint_pos(target_pos)
+    # 4. Apply the same scaling and offset recorded in deploy.yaml.
+    target_pos = default_pos + action * scale
+    send_joint_targets(target_pos)
 
-    # 5. 等待一个控制周期（20ms = 50Hz）
+    # 5. Maintain the 20 ms control period: 50 Hz.
     time.sleep(0.02)
 ```
 
 > [!WARNING]
-> **Sim-to-Real 部署有风险！** 建议首次部署时：
-> 1. 先用吊绳悬挂机器狗，让腿悬空运行
-> 2. 确认关节运动正常后再放到地面
-> 3. 准备好随时按下急停按钮
+> **Sim-to-real deployment can damage the robot or injure people.** Before the first physical test:
+>
+> 1. Validate the policy in Isaac Lab and MuJoCo sim-to-sim.
+> 2. Suspend the robot securely so its feet cannot strike the ground or nearby people.
+> 3. Verify joint ordering, signs, limits, gains, and the emergency-stop path.
+> 4. Keep a trained operator ready to trigger the physical emergency stop.
 
-### 6.3 deploy.yaml 关键字段说明
+### 6.3 Important `deploy.yaml` Fields
+
+The exact generated structure can change with the environment configuration, but important values include:
 
 ```yaml
-joint_ids_map: [3, 0, 9, 6, ...]   # 仿真关节顺序 → 真实电机顺序的映射
-step_dt: 0.02                       # 控制频率 = 50Hz
-default_joint_pos: [0.1, -0.1, ...] # 站立时的默认关节角度
-scale: [0.25, 0.25, ...]            # 动作缩放系数
-offset: [0.1, -0.1, ...]            # 动作偏移（= 默认站姿）
+joint_ids_map: [3, 0, 9, 6, ...]    # Simulation joint order → SDK motor order
+step_dt: 0.02                        # Control period: 20 ms, or 50 Hz
+default_joint_pos: [0.1, -0.1, ...] # Default simulated joint positions
+scale: [0.25, 0.25, ...]            # Action scaling
+offset: [0.1, -0.1, ...]            # Action offset, normally the default pose
 ```
 
 ---
 
-## 7. 常用命令速查
+## 7. Command Reference
 
-### 训练（无界面，速度最快）
+Run these commands from the repository root after activating an environment that contains compatible versions of Isaac Sim, Isaac Lab, and RSL-RL.
+
+### List Registered Unitree Tasks
+
 ```bash
-cd ~/Documents/unitree_projects/unitree_rl_lab
-source ~/Documents/unitree_projects/IsaacLab/env_isaaclab/bin/activate
-export LD_LIBRARY_PATH=$(python3 -c "import site, glob, os; print(':'.join(glob.glob(os.path.join(site.getsitepackages()[0], 'nvidia/*/lib'))))"):$LD_LIBRARY_PATH
-
-python scripts/rsl_rl/train.py --task Unitree-Go2-Velocity --num_envs 4096 --max_iterations 3000 --headless
+./unitree_rl_lab.sh --list
 ```
 
-### 训练（带 3D 界面观看）
+### Headless Training
+
 ```bash
-python scripts/rsl_rl/train.py --task Unitree-Go2-Velocity --num_envs 16 --max_iterations 3000 --viz kit
+python scripts/rsl_rl/train.py \
+    --task Unitree-Go2-Velocity \
+    --num_envs 4096 \
+    --max_iterations 3000 \
+    --headless
 ```
 
-### 回放训练结果（带 3D 界面）
+The wrapper provides the equivalent training entry point and enables headless mode automatically:
+
 ```bash
-python scripts/rsl_rl/play.py --task Unitree-Go2-Velocity --num_envs 16 --viz kit
+./unitree_rl_lab.sh --train \
+    --task Unitree-Go2-Velocity \
+    --num_envs 4096 \
+    --max_iterations 3000
 ```
 
-### 关键参数说明
-| 参数 | 含义 |
+### Playback with the GUI
+
+```bash
+python scripts/rsl_rl/play.py \
+    --task Unitree-Go2-Velocity \
+    --num_envs 16
+```
+
+To select a specific checkpoint, pass the supported `--checkpoint` argument to `play.py`.
+
+### Important Arguments
+
+| Argument | Meaning |
 |:---|:---|
-| `--num_envs N` | 同时仿真的机器狗数量 |
-| `--max_iterations N` | 训练迭代次数 |
-| `--viz kit` | 打开 3D GUI 窗口 |
-| `--headless` | 无界面模式（训练更快） |
+| `--num_envs N` | Number of simulated robots running in parallel |
+| `--max_iterations N` | Number of PPO training iterations |
+| `--checkpoint PATH` | Checkpoint used for playback or resuming, depending on the entry point |
+| `--headless` | Runs without the graphical interface and is normally faster for training |
 
 ---
 
-## 8. 常见问题
+## 8. Frequently Asked Questions
 
-**Q: 为什么刚开始训练时狗都在摔倒？**
-A: 正常！神经网络权重是随机初始化的，此时输出的关节角度也是随机的。通过不断试错和奖励反馈，网络会逐渐学会保持平衡和走路。
+**Why do all the robots fall over at the beginning of training?**
 
-**Q: 训练多久狗能学会走路？**
-A: 使用 4096 个并行环境 + 无界面模式，大约 500~1000 个 iteration（约 5~10 分钟）就能看到初步的行走能力。3000 个 iteration 后步态较为成熟。
+This is expected. The policy starts with randomly initialized parameters, so its initial actions are effectively untrained. Repeated interaction and reward feedback gradually teach it to balance and move.
 
-**Q: 仿真中学到的策略，放到真实机器狗上能直接用吗？**
-A: 基本可以，但需要注意 Sim-to-Real Gap（仿真与现实的差距）。训练中已经加入了一些域随机化（Domain Randomization）来缩小这个差距，比如随机化地面摩擦力、机体质量等。参见 [EventCfg](file:///home/rodney/Documents/unitree_projects/unitree_rl_lab/source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L115-L184)。
+**How long does it take to learn a usable gait?**
+
+Training time depends strongly on the GPU, number of environments, simulator settings, and reward configuration. On suitable NVIDIA hardware, early walking behavior may emerge within hundreds of iterations, while a mature policy commonly requires several thousand. Treat timing estimates as hardware-specific measurements rather than guarantees.
+
+**Can a policy trained in simulation be deployed directly to the real robot?**
+
+Not safely without validation. The simulation and physical robot differ in actuator dynamics, communication delay, friction, contact behavior, sensor noise, and model parameters. This project uses domain randomization—such as randomized friction and base mass—to reduce that sim-to-real gap, but you should still perform structured evaluation and MuJoCo sim-to-sim testing before any physical deployment. See [`EventCfg`](source/unitree_rl_lab/unitree_rl_lab/tasks/locomotion/robots/go2/velocity_env_cfg.py#L115-L184) for the configured randomization events.
+
+**Why can a high training reward still produce a poor robot?**
+
+The policy optimizes exactly what the reward and termination functions measure. If those measurements omit an important behavior—or allow an unintended shortcut—the numeric reward can improve without producing the desired gait. Always evaluate concrete metrics such as command tracking, upright rate, undesirable contacts, energy use, and robustness under controlled test conditions.
